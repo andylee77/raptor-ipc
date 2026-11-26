@@ -101,8 +101,8 @@ struct rss_ring {
     rss_ring_header_t *header;
     rss_ring_slot_t *slots;
     uint32_t open_incarnation; /* incarnation at time of open */
-    uint32_t own_data_size;    /* producer: data region THIS handle mapped */
-    uint32_t own_slot_count;   /* producer: slots THIS handle mapped */
+    uint32_t own_data_size;    /* data region THIS handle mapped, validated once at open */
+    uint32_t own_slot_count;   /* slots THIS handle mapped, validated once at open */
     uint8_t *data;
     size_t total_size;
     int shm_fd;
@@ -121,6 +121,15 @@ static int ring_map_ref(rss_ring_t *ring)
 {
     rss_ring_header_t *hdr = ring->header;
     char enc_shm[128];
+    /* The producer owns these header fields; whoever can write the ring can
+     * rewrite them, and consumers size buffers from them. */
+    uint32_t rmem_size = hdr->ref_rmem_size;
+    uint32_t stride = hdr->ref_buf_stride;
+    if (rmem_size == 0 || rmem_size > RSS_RING_MAX_REGION || stride > rmem_size) {
+        RSS_IPC_WARN("ring %s: refmode header rejected: rmem_size=%u stride=%u", ring->name,
+                     rmem_size, stride);
+        return -1;
+    }
     snprintf(enc_shm, sizeof(enc_shm), "/rss_enc_%s", ring->name);
     ring->ref_open_gen = atomic_load_explicit(&hdr->ref_gen, memory_order_acquire);
     ring->ref_fd = shm_open(enc_shm, O_RDONLY, 0);
@@ -128,12 +137,18 @@ static int ring_map_ref(rss_ring_t *ring)
         RSS_IPC_TRACE("ring %s: shm_open(%s) failed, trying /dev/rmem", ring->name, enc_shm);
         ring->ref_fd = open("/dev/rmem", O_RDONLY);
         if (ring->ref_fd >= 0)
-            ring->ref_data = mmap(NULL, hdr->ref_rmem_size, PROT_READ, MAP_SHARED, ring->ref_fd,
+            ring->ref_data = mmap(NULL, rmem_size, PROT_READ, MAP_SHARED, ring->ref_fd,
                                   (off_t)hdr->ref_rmem_offset);
         else
             RSS_IPC_WARN("ring %s: refmode: no shm and no /dev/rmem", ring->name);
     } else {
-        ring->ref_data = mmap(NULL, hdr->ref_rmem_size, PROT_READ, MAP_SHARED, ring->ref_fd, 0);
+        /* Pages past the end of the file fault with SIGBUS */
+        struct stat st;
+        if (fstat(ring->ref_fd, &st) == 0 && (uint64_t)st.st_size >= rmem_size)
+            ring->ref_data = mmap(NULL, rmem_size, PROT_READ, MAP_SHARED, ring->ref_fd, 0);
+        else
+            RSS_IPC_WARN("ring %s: %s is smaller than ref_rmem_size %u", ring->name, enc_shm,
+                         rmem_size);
     }
     if (!ring->ref_data || ring->ref_data == MAP_FAILED) {
         RSS_IPC_WARN("ring %s: refmode mmap failed: size=%u offset=%u: %s", ring->name,
@@ -144,7 +159,7 @@ static int ring_map_ref(rss_ring_t *ring)
         ring->ref_fd = -1;
         return -1;
     }
-    ring->ref_mapped_size = hdr->ref_rmem_size;
+    ring->ref_mapped_size = rmem_size;
     return 0;
 }
 
@@ -778,7 +793,7 @@ rss_ring_t *rss_ring_open(const char *name)
     uint32_t sc = hdr->slot_count;
     uint32_t ds = hdr->data_size;
     if (sc == 0 || sc > RSS_RING_MAX_SLOTS || (sc & (sc - 1)) != 0 || ds == 0 ||
-        ring_total_size(sc, ds) > ring->total_size) {
+        ds > RSS_RING_MAX_REGION || ring_total_size(sc, ds) > ring->total_size) {
         RSS_IPC_WARN("ring_open %s: validation failed: slots=%u data=%u total=%zu (file=%zu)", name,
                      sc, ds, ring_total_size(sc, ds), ring->total_size);
         munmap(base, ring->total_size);
@@ -786,6 +801,8 @@ rss_ring_t *rss_ring_open(const char *name)
     }
 
     ring_set_pointers(ring, base, sc);
+    ring->own_slot_count = sc;
+    ring->own_data_size = ds;
     ring->open_incarnation = atomic_load_explicit(&hdr->incarnation, memory_order_relaxed);
 
     /* Reference mode: frame data in external shared memory.
@@ -837,7 +854,7 @@ int rss_ring_read(rss_ring_t *ring, uint64_t *read_seq, uint8_t *dest, uint32_t 
     if (inc != ring->open_incarnation)
         return RSS_EOVERFLOW;
 
-    uint32_t slot_count = hdr->slot_count;
+    uint32_t slot_count = ring->own_slot_count;
 
     /* Load write_seq with acquire -- pairs with the producer's release
      * store, ensuring all slot and data writes are visible. */
@@ -886,7 +903,7 @@ int rss_ring_read(rss_ring_t *ring, uint64_t *read_seq, uint8_t *dest, uint32_t 
     }
 
     /* Bounds check: ensure offset+length doesn't exceed the backing region. */
-    uint32_t region_size = ring->ref_data ? hdr->ref_rmem_size : hdr->data_size;
+    uint32_t region_size = ring->ref_data ? ring->ref_mapped_size : ring->own_data_size;
     if (data_offset > region_size || data_length > region_size - data_offset) {
         *read_seq = wseq;
         return RSS_EOVERFLOW;
@@ -944,7 +961,7 @@ int rss_ring_peek(rss_ring_t *ring, uint64_t *read_seq, const uint8_t **data_ptr
     if (inc != ring->open_incarnation)
         return RSS_EOVERFLOW;
 
-    uint32_t slot_count = hdr->slot_count;
+    uint32_t slot_count = ring->own_slot_count;
     uint64_t wseq = atomic_load_explicit(&hdr->write_seq, memory_order_acquire);
 
     /* Sequences are 1-based and write_seq is release-stored after the
@@ -977,7 +994,7 @@ int rss_ring_peek(rss_ring_t *ring, uint64_t *read_seq, const uint8_t **data_ptr
         return RSS_EOVERFLOW;
     }
 
-    uint32_t region_size = ring->ref_data ? hdr->ref_rmem_size : hdr->data_size;
+    uint32_t region_size = ring->ref_data ? ring->ref_mapped_size : ring->own_data_size;
     if (data_offset > region_size || data_length > region_size - data_offset) {
         *read_seq = wseq;
         return RSS_EOVERFLOW;
@@ -1011,7 +1028,7 @@ int rss_ring_peek_done(rss_ring_t *ring, const rss_ring_slot_t *meta)
     }
 
     /* For embedded: check that the slot wasn't recycled */
-    uint32_t slot_count = hdr->slot_count;
+    uint32_t slot_count = ring->own_slot_count;
     uint32_t idx = (uint32_t)(meta->seq % slot_count);
     uint64_t slot_seq =
         atomic_load_explicit((_Atomic uint64_t *)&ring->slots[idx].seq, memory_order_acquire);
@@ -1081,10 +1098,12 @@ uint32_t rss_ring_max_frame_size(rss_ring_t *ring)
 {
     if (!ring || !ring->header)
         return 0;
-    const rss_ring_header_t *hdr = ring->header;
-    if (hdr->flags & RSS_RING_FLAG_REFMODE)
-        return hdr->ref_buf_stride ? hdr->ref_buf_stride : 262144;
-    return hdr->data_size;
+    if (ring->ref_data) {
+        uint32_t stride = ring->header->ref_buf_stride;
+        stride = stride ? stride : 262144;
+        return stride < ring->ref_mapped_size ? stride : ring->ref_mapped_size;
+    }
+    return ring->own_data_size;
 }
 
 void rss_ring_request_idr(rss_ring_t *ring)

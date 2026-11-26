@@ -54,6 +54,7 @@ typedef struct {
 struct rss_osd_shm {
     rss_osd_header_t *header;
     uint8_t *buf[2];
+    uint32_t width, height; /* validated at create/open; the header is shared */
     size_t total_size;
     int shm_fd;
     int event_fd;
@@ -129,6 +130,8 @@ rss_osd_shm_t *rss_osd_create(const char *name, uint32_t width, uint32_t height)
     }
 
     osd_set_pointers(shm, base, buf_size);
+    shm->width = width;
+    shm->height = height;
 
     /* Initialise header. */
     memset(shm->header, 0, PAGE_SIZE);
@@ -196,7 +199,7 @@ uint8_t *rss_osd_get_draw_buffer(rss_osd_shm_t *shm)
         return NULL;
 
     /* Return the inactive buffer: the one the consumer is NOT reading. */
-    int active = atomic_load_explicit(&shm->header->active_buf, memory_order_relaxed);
+    int active = atomic_load_explicit(&shm->header->active_buf, memory_order_relaxed) & 1;
     return shm->buf[1 - active];
 }
 
@@ -206,7 +209,7 @@ void rss_osd_publish(rss_osd_shm_t *shm)
         return;
 
     /* Swap: the buffer we just drew into becomes the active one. */
-    int active = atomic_load_explicit(&shm->header->active_buf, memory_order_relaxed);
+    int active = atomic_load_explicit(&shm->header->active_buf, memory_order_relaxed) & 1;
     int new_active = 1 - active;
 
     /* Two stores with release ordering. The consumer acquires on dirty,
@@ -289,6 +292,8 @@ rss_osd_shm_t *rss_osd_open(const char *name)
     }
 
     osd_set_pointers(shm, base, hdr->buf_size);
+    shm->width = hdr->width;
+    shm->height = hdr->height;
 
     /* Consumer notification is via the atomic dirty flag in SHM
      * (polled by rss_osd_check_dirty), not eventfd. eventfd is
@@ -326,12 +331,12 @@ const uint8_t *rss_osd_get_active_buffer(rss_osd_shm_t *shm, uint32_t *width, ui
 
     /* Acquire ordering: see the bitmap data that the producer wrote
      * before setting active_buf. */
-    int active = atomic_load_explicit(&shm->header->active_buf, memory_order_acquire);
+    int active = atomic_load_explicit(&shm->header->active_buf, memory_order_acquire) & 1;
 
     if (width)
-        *width = shm->header->width;
+        *width = shm->width;
     if (height)
-        *height = shm->header->height;
+        *height = shm->height;
 
     return shm->buf[active];
 }

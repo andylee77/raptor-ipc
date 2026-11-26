@@ -730,6 +730,115 @@ TEST ring_report_drop_domain_jump(void)
     PASS();
 }
 
+/* Header fields are shared memory: a consumer validates them at open and
+ * must keep using what it validated. */
+TEST ring_consumer_survives_header_rewrite(void)
+{
+    rss_ring_t *p = rss_ring_create("t_hdrw", 8, 4096);
+    ASSERT(p);
+    uint8_t d[16];
+    memset(d, 0x5A, sizeof(d));
+    ASSERT_EQ(0, rss_ring_publish(p, d, sizeof(d), 1, 0, 1, RSS_SRC_SEQ_NONE));
+    ASSERT_EQ(0, rss_ring_publish(p, d, sizeof(d), 2, 0, 0, RSS_SRC_SEQ_NONE));
+    rss_ring_t *c = rss_ring_open("t_hdrw");
+    ASSERT(c);
+
+    rss_ring_header_t *hdr = (rss_ring_header_t *)rss_ring_get_header(p);
+    hdr->slot_count = 0;
+    hdr->data_size = 0xFFFFFFFFu;
+
+    uint8_t out[64];
+    uint32_t len = 0;
+    uint64_t rs = 1;
+    ASSERT_EQ(0, rss_ring_read(c, &rs, out, sizeof(out), &len, NULL));
+    ASSERT_EQ(16u, len);
+    ASSERT_EQ(0x5A, out[0]);
+
+    const uint8_t *ptr;
+    rss_ring_slot_t meta;
+    ASSERT_EQ(0, rss_ring_peek(c, &rs, &ptr, &len, &meta));
+    ASSERT_EQ(0, rss_ring_peek_done(c, &meta));
+    ASSERT_EQ(4096u, rss_ring_max_frame_size(c));
+
+    hdr->slot_count = 8;
+    hdr->data_size = 4096;
+    rss_ring_close(c);
+    rss_ring_destroy(p);
+    PASS();
+}
+
+TEST ring_open_rejects_oversize_region(void)
+{
+    rss_ring_t *p = rss_ring_create("t_big", 8, RSS_RING_MAX_REGION + 4096);
+    ASSERT(p);
+    ASSERT_EQ(NULL, rss_ring_open("t_big"));
+    rss_ring_destroy(p);
+    PASS();
+}
+
+static rss_ring_t *ref_ring(const char *name, size_t shm_size, uint32_t rmem, uint32_t stride)
+{
+    char enc[96];
+    snprintf(enc, sizeof(enc), "/rss_enc_%s", name);
+    int rfd = shm_open(enc, O_CREAT | O_RDWR, 0666);
+    if (rfd < 0)
+        return NULL;
+    int rc = ftruncate(rfd, (off_t)shm_size);
+    close(rfd);
+    rss_ring_t *p = rss_ring_create(name, 8, 4096);
+    if (rc != 0 || !p)
+        return NULL;
+    if (rss_ring_enable_refmode(p, rmem, 0, 2, stride) != 0)
+        return NULL;
+    return p;
+}
+
+TEST ring_open_rejects_bad_refmode_header(void)
+{
+    /* stride past the region: a consumer sizing buffers from it wraps */
+    rss_ring_t *p = ref_ring("t_rhs", 8192, 8192, 0xFFFFFF80u);
+    ASSERT(p);
+    ASSERT_EQ(NULL, rss_ring_open("t_rhs"));
+    rss_ring_destroy(p);
+    shm_unlink("/rss_enc_t_rhs");
+
+    /* region larger than the shm file: touching it would raise SIGBUS */
+    p = ref_ring("t_rhf", 4096, 8192, 4096);
+    ASSERT(p);
+    ASSERT_EQ(NULL, rss_ring_open("t_rhf"));
+    rss_ring_destroy(p);
+    shm_unlink("/rss_enc_t_rhf");
+    PASS();
+}
+
+TEST ring_ref_consumer_survives_header_rewrite(void)
+{
+    rss_ring_t *p = ref_ring("t_rhw", 8192, 8192, 4096);
+    ASSERT(p);
+    rss_ring_t *c = rss_ring_open("t_rhw");
+    ASSERT(c);
+    /* a slot whose data lies past the mapping */
+    ASSERT_EQ(0, rss_ring_publish_ref(p, 8000, 1000, 1, 0, 1, 0, RSS_SRC_SEQ_NONE));
+
+    rss_ring_header_t *hdr = (rss_ring_header_t *)rss_ring_get_header(p);
+    hdr->ref_rmem_size = 0x40000000u;
+    hdr->ref_buf_stride = 0xFFFFFF80u;
+    ASSERT(rss_ring_max_frame_size(c) <= 8192u);
+
+    uint8_t out[2048];
+    uint32_t len = 0;
+    uint64_t rs = 1;
+    ASSERT_EQ(RSS_EOVERFLOW, rss_ring_read(c, &rs, out, sizeof(out), &len, NULL));
+    rs = 1;
+    const uint8_t *ptr;
+    ASSERT_EQ(RSS_EOVERFLOW, rss_ring_peek(c, &rs, &ptr, &len, NULL));
+
+    rss_ring_close(c);
+    rss_ring_destroy(p);
+    shm_unlink("/rss_enc_t_rhw");
+    PASS();
+}
+
 SUITE(ring_suite)
 {
     RUN_TEST(ring_create_open);
@@ -756,4 +865,8 @@ SUITE(ring_suite)
     RUN_TEST(ring_src_seq_loss);
     RUN_TEST(ring_report_drop_domain_jump);
     RUN_TEST(ring_ref_seq_loss);
+    RUN_TEST(ring_consumer_survives_header_rewrite);
+    RUN_TEST(ring_open_rejects_oversize_region);
+    RUN_TEST(ring_open_rejects_bad_refmode_header);
+    RUN_TEST(ring_ref_consumer_survives_header_rewrite);
 }

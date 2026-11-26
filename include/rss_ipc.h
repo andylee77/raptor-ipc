@@ -53,6 +53,8 @@ void rss_ipc_log(int level, const char *file, int line, const char *fmt, ...)
 #define RSS_RING_MAGIC 0x52535352 /* "RSSR" */
 #define RSS_RING_VERSION 5
 #define RSS_RING_MAX_SLOTS 64
+/* Largest data or refmode region a consumer accepts; keeps size sums in uint32 */
+#define RSS_RING_MAX_REGION (1u << 30)
 #define RSS_RING_SHM_PREFIX "/rss_ring_"
 
 #define RSS_EOVERFLOW (-75) /* consumer fell behind */
