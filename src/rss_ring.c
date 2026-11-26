@@ -244,10 +244,10 @@ rss_ring_t *rss_ring_create(const char *name, uint32_t slot_count, uint32_t data
     /* Reuse existing SHM inode so consumer mmaps that opened the same
      * name see the new header via the shared page cache. No O_TRUNC
      * (SIGBUS risk on consumers reading during truncate) and no O_EXCL
-     * + shm_unlink (new inode orphans existing consumer mmaps).
-     * 0666: all daemons run as root on a single-user embedded camera. */
-    ring->shm_fd = shm_open(shm_name, O_CREAT | O_RDWR, 0666);
-    if (ring->shm_fd < 0)
+     * + shm_unlink (new inode orphans existing consumer mmaps). A reused
+     * inode keeps its old mode, hence the fchmod. */
+    ring->shm_fd = shm_open(shm_name, O_CREAT | O_RDWR, 0600);
+    if (ring->shm_fd < 0 || fchmod(ring->shm_fd, 0600) < 0)
         goto fail;
 
     if (ftruncate(ring->shm_fd, (off_t)ring->total_size) < 0)

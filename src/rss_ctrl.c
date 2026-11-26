@@ -317,10 +317,9 @@ rss_ctrl_t *rss_ctrl_listen(const char *sock_path)
     addr.sun_family = AF_UNIX;
     snprintf(addr.sun_path, sizeof(addr.sun_path), "%s", sock_path);
 
-    /* Set umask to 0 around bind so the socket is created with 0666
-     * atomically — no window where umask-derived restrictive permissions
-     * would prevent other daemons from connecting. */
-    mode_t old_umask = umask(0);
+    /* Owner only, set atomically by the umask around bind: a connection
+     * here can read secrets, rewrite config and write files as root. */
+    mode_t old_umask = umask(0177);
     int bind_ret = bind(ctrl->listen_fd, (struct sockaddr *)&addr, sizeof(addr));
     umask(old_umask);
     if (bind_ret < 0) {
@@ -395,8 +394,7 @@ int rss_ctrl_accept_and_handle(rss_ctrl_t *ctrl,
      * Read the request, bounded at five seconds for the whole message rather
      * than for each poll of it. It used to be per poll, excused on the
      * grounds that the socket was root-only and local -- which was never true
-     * of this socket: it is created 0666 on purpose, a few lines above, so
-     * that a non-root client can use it. A local process trickling one byte
+     * of this socket when it was created 0666. A local process trickling one byte
      * every 4.9 s could hold a daemon's serve loop for as long as it cared
      * to, and rcd's loop is the camera's whole configuration interface.
      */
